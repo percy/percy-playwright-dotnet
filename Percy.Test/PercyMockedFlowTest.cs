@@ -1336,6 +1336,100 @@ namespace PercyIO.Playwright.Tests
             var page = CdpPage(session.Object);
             InvokeExposeClosedShadowRoots(page.Object); // must not throw
         }
+
+        // ─── ICDPSession.SendAsync runtime binding (PER-11924) ──────────────────────
+        // Playwright 1.65.0 changed SendAsync(string, Dictionary) to
+        // SendAsync(string, Dictionary, CDPSessionSendOptions? options = null). The SDK binds at
+        // runtime so one binary works on both. The fake below has the 1.65 shape.
+
+        public sealed class FakeSendOptions { public float? Timeout { get; set; } }
+
+        public interface IFakeCdpSession165
+        {
+            Task<JsonElement?> SendAsync(string method, Dictionary<string, object>? args = null, FakeSendOptions? options = null);
+        }
+
+        private sealed class FakeCdpSession165 : IFakeCdpSession165
+        {
+            public string? LastMethod;
+            public Dictionary<string, object>? LastArgs;
+            public FakeSendOptions? LastOptions = new FakeSendOptions();
+            public Exception? ThrowSync;
+
+            public Task<JsonElement?> SendAsync(string method, Dictionary<string, object>? args = null, FakeSendOptions? options = null)
+            {
+                if (ThrowSync != null) throw ThrowSync;
+                LastMethod = method; LastArgs = args; LastOptions = options;
+                return Task.FromResult<JsonElement?>(Json("{\"ok\":true}"));
+            }
+        }
+
+        [Fact]
+        public void FindCdpSendMethod_BindsToTheLoadedPlaywrightSignature()
+        {
+            var mi = Percy.FindCdpSendMethod(typeof(ICDPSession));
+            Assert.NotNull(mi);
+            var ps = mi!.GetParameters();
+            Assert.Equal(typeof(string), ps[0].ParameterType);
+            Assert.Equal(typeof(Dictionary<string, object>), ps[1].ParameterType);
+            Assert.All(ps.Skip(2), p => Assert.True(p.IsOptional));
+        }
+
+        [Fact]
+        public void FindCdpSendMethod_BindsToThreeParameterShapeFromPlaywright165()
+        {
+            var mi = Percy.FindCdpSendMethod(typeof(IFakeCdpSession165));
+            Assert.NotNull(mi);
+            Assert.Equal(3, mi!.GetParameters().Length);
+        }
+
+        [Fact]
+        public void InvokeCdpSend_ThreeParameterShape_FillsOptionalDefaultAndReturnsResult()
+        {
+            var fake = new FakeCdpSession165();
+            var mi = Percy.FindCdpSendMethod(typeof(IFakeCdpSession165))!;
+            var args = new Dictionary<string, object> { { "backendNodeId", 10 } };
+
+            var result = Percy.InvokeCdpSend(fake, mi, "DOM.resolveNode", args);
+
+            Assert.Equal("DOM.resolveNode", fake.LastMethod);
+            Assert.Same(args, fake.LastArgs);
+            Assert.Null(fake.LastOptions);
+            Assert.True(result.HasValue);
+            Assert.True(result!.Value.GetProperty("ok").GetBoolean());
+        }
+
+        [Fact]
+        public void InvokeCdpSend_UnwrapsSynchronousExceptions()
+        {
+            var fake = new FakeCdpSession165 { ThrowSync = new InvalidOperationException("cdp boom") };
+            var mi = Percy.FindCdpSendMethod(typeof(IFakeCdpSession165))!;
+
+            var ex = Assert.Throws<InvalidOperationException>(() => Percy.InvokeCdpSend(fake, mi, "DOM.enable", null));
+            Assert.Equal("cdp boom", ex.Message);
+        }
+
+        [Fact]
+        public void InvokeCdpSend_PropagatesFaultedTaskException()
+        {
+            var session = new Mock<ICDPSession>();
+            session.Setup(s => s.SendAsync(It.IsAny<string>(), It.IsAny<Dictionary<string, object>?>()))
+                .ThrowsAsync(new TimeoutException("cdp timeout"));
+            var mi = Percy.FindCdpSendMethod(typeof(ICDPSession))!;
+
+            Assert.Throws<TimeoutException>(() => Percy.InvokeCdpSend(session.Object, mi, "DOM.enable", null));
+        }
+
+        [Fact]
+        public void InvokeCdpSend_NullResult_ReturnsNull()
+        {
+            var session = new Mock<ICDPSession>();
+            session.Setup(s => s.SendAsync(It.IsAny<string>(), It.IsAny<Dictionary<string, object>?>()))
+                .Returns(Task.FromResult<JsonElement?>(null));
+            var mi = Percy.FindCdpSendMethod(typeof(ICDPSession))!;
+
+            Assert.Null(Percy.InvokeCdpSend(session.Object, mi, "DOM.enable", null));
+        }
     }
 
     [CollectionDefinition("PercyMockedFlow", DisableParallelization = true)]
