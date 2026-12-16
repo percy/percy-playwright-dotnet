@@ -386,8 +386,8 @@ namespace PercyIO.Playwright
             }
             catch (TargetInvocationException tie) when (tie.InnerException != null)
             {
-                ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
-                throw;
+                // Rethrow the real exception, not reflection's wrapper. Throw() always throws.
+                ExceptionDispatchInfo.Capture(tie.InnerException).Throw(); throw;
             }
             task.ConfigureAwait(false).GetAwaiter().GetResult();
             object? result = task.GetType().GetProperty("Result")?.GetValue(task);
@@ -396,11 +396,15 @@ namespace PercyIO.Playwright
 
         private static JsonElement? CdpSend(ICDPSession session, string method, Dictionary<string, object>? args = null)
         {
-            MethodInfo? sendMethod = _cdpSendMethod ??= FindCdpSendMethod(typeof(ICDPSession));
-            if (sendMethod == null)
-                throw new MissingMethodException("Microsoft.Playwright.ICDPSession", "SendAsync");
+            MethodInfo sendMethod = _cdpSendMethod ??= FindCdpSendMethod(typeof(ICDPSession))
+                ?? throw new MissingMethodException("Microsoft.Playwright.ICDPSession", "SendAsync");
             return InvokeCdpSend(session, sendMethod, method, args);
         }
+
+        // Snapshot() calls ExposeClosedShadowRoots through this delegate. The method is only
+        // JIT-compiled when the delegate is invoked, so a Playwright API mismatch still surfaces
+        // inside Snapshot()'s try/catch; tests replace it to drive that catch.
+        private static Action<IPage> _exposeClosedShadowRoots = ExposeClosedShadowRoots;
 
         /// <summary>
         /// Use CDP to discover closed shadow roots and expose them to PercyDOM.serialize().
@@ -1153,7 +1157,7 @@ namespace PercyIO.Playwright
                 // when this method is JIT-compiled) must not cost the snapshot.
                 try
                 {
-                    ExposeClosedShadowRoots(page);
+                    _exposeClosedShadowRoots(page);
                 }
                 catch (Exception err)
                 {

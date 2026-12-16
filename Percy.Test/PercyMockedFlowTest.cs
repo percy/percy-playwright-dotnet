@@ -1,4 +1,4 @@
-using Xunit;
+﻿using Xunit;
 using Moq;
 using System;
 using System.Collections.Generic;
@@ -735,6 +735,34 @@ namespace PercyIO.Playwright.Tests
             JObject? result = Percy.Snapshot(page.Object, "Data Snapshot");
             Assert.NotNull(result);
             Assert.Equal(7, (int)result!["snapshot"]!["id"]!);
+        }
+
+        [Fact]
+        public void Snapshot_WhenExposeClosedShadowRootsThrows_StillPostsSnapshot()
+        {
+            // PER-11924: a failure in the closed-shadow-root step (on Playwright 1.65 it was a
+            // MissingMethodException) must be logged and must not drop the snapshot.
+            FieldInfo hook = PercyType.GetField("_exposeClosedShadowRoots", BindingFlags.NonPublic | BindingFlags.Static)!;
+            object original = hook.GetValue(null)!;
+            hook.SetValue(null, new Action<IPage>(_ => throw new MissingMethodException("Microsoft.Playwright.ICDPSession", "SendAsync")));
+            try
+            {
+                Percy.Enabled = () => true;
+                Percy.setSessionType("web");
+                ClearCliConfig();
+                Percy.setHttpClient(new HttpClient(
+                    SnapshotHttp("{\"success\":true,\"data\":{\"snapshot\":{\"id\":9}}}")));
+                ResetDom();
+
+                var page = SnapshotPage();
+                JObject? result = Percy.Snapshot(page.Object, "Shadow Failure Snapshot");
+                Assert.NotNull(result);
+                Assert.Equal(9, (int)result!["snapshot"]!["id"]!);
+            }
+            finally
+            {
+                hook.SetValue(null, original);
+            }
         }
 
         // ─── Screenshot(IPage,...) overload wrapper (827-831) + success-false/data (834-877) ──
