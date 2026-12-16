@@ -8,6 +8,8 @@ using System.Reflection;
 using System.ComponentModel;
 using System.Threading.Tasks;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Playwright;
@@ -340,9 +342,74 @@ namespace PercyIO.Playwright
 
         public class Options : Dictionary<string, object> { }
 
+        // Microsoft.Playwright 1.65.0 added a third optional parameter (CDPSessionSendOptions)
+        // to ICDPSession.SendAsync. Optional parameters are filled in at compile time, so a call
+        // compiled against the two-parameter method throws MissingMethodException on >= 1.65
+        // (PER-11924), and a call compiled against the three-parameter one would throw the same
+        // on < 1.65. Bind at runtime to whichever SendAsync the loaded Playwright has, filling
+        // any trailing optional parameters with their defaults.
+        private static MethodInfo? _cdpSendMethod;
+
+        internal static MethodInfo? FindCdpSendMethod(Type sessionType)
+        {
+            return sessionType.GetMethods()
+                .Where(m => m.Name == "SendAsync")
+                .Select(m => new { Method = m, Params = m.GetParameters() })
+                .Where(x => x.Params.Length >= 2
+                    && x.Params[0].ParameterType == typeof(string)
+                    && x.Params[1].ParameterType == typeof(Dictionary<string, object>)
+                    && x.Params.Skip(2).All(p => p.IsOptional)
+                    && typeof(Task).IsAssignableFrom(x.Method.ReturnType))
+                .OrderBy(x => x.Params.Length)
+                .Select(x => x.Method)
+                .FirstOrDefault();
+        }
+
+        internal static JsonElement? InvokeCdpSend(object session, MethodInfo sendMethod, string method, Dictionary<string, object>? args)
+        {
+            ParameterInfo[] parameters = sendMethod.GetParameters();
+            object?[] argv = new object?[parameters.Length];
+            argv[0] = method;
+            argv[1] = args;
+            for (int i = 2; i < parameters.Length; i++)
+            {
+                ParameterInfo p = parameters[i];
+                argv[i] = p.HasDefaultValue && p.DefaultValue != DBNull.Value
+                    ? p.DefaultValue
+                    : (p.ParameterType.IsValueType ? Activator.CreateInstance(p.ParameterType) : null);
+            }
+
+            Task task;
+            try
+            {
+                task = (Task)sendMethod.Invoke(session, argv)!;
+            }
+            catch (TargetInvocationException tie) when (tie.InnerException != null)
+            {
+                // Rethrow the real exception, not reflection's wrapper. Throw() always throws.
+                ExceptionDispatchInfo.Capture(tie.InnerException).Throw(); throw;
+            }
+            task.ConfigureAwait(false).GetAwaiter().GetResult();
+            object? result = task.GetType().GetProperty("Result")?.GetValue(task);
+            return result is JsonElement element ? element : (JsonElement?)null;
+        }
+
+        private static JsonElement? CdpSend(ICDPSession session, string method, Dictionary<string, object>? args = null)
+        {
+            MethodInfo sendMethod = _cdpSendMethod ??= FindCdpSendMethod(typeof(ICDPSession))
+                ?? throw new MissingMethodException("Microsoft.Playwright.ICDPSession", "SendAsync");
+            return InvokeCdpSend(session, sendMethod, method, args);
+        }
+
+        // Snapshot() calls ExposeClosedShadowRoots through this delegate. The method is only
+        // JIT-compiled when the delegate is invoked, so a Playwright API mismatch still surfaces
+        // inside Snapshot()'s try/catch; tests replace it to drive that catch.
+        private static Action<IPage> _exposeClosedShadowRoots = ExposeClosedShadowRoots;
+
         /// <summary>
         /// Use CDP to discover closed shadow roots and expose them to PercyDOM.serialize().
         /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ExposeClosedShadowRoots(IPage page)
         {
             ICDPSession? cdpSession = null;
@@ -358,13 +425,13 @@ namespace PercyIO.Playwright
 
             try
             {
-                cdpSession.SendAsync("DOM.enable").ConfigureAwait(false).GetAwaiter().GetResult();
+                CdpSend(cdpSession, "DOM.enable");
 
-                var docResult = cdpSession.SendAsync("DOM.getDocument", new Dictionary<string, object>
+                var docResult = CdpSend(cdpSession, "DOM.getDocument", new Dictionary<string, object>
                 {
                     { "depth", -1 },
                     { "pierce", true }
-                }).ConfigureAwait(false).GetAwaiter().GetResult();
+                });
 
                 var root = docResult.Value.GetProperty("root");
 
@@ -394,20 +461,20 @@ namespace PercyIO.Playwright
                     // keep going so partial capture still wins.
                     try
                     {
-                        var hostResult = cdpSession.SendAsync("DOM.resolveNode", new Dictionary<string, object>
+                        var hostResult = CdpSend(cdpSession, "DOM.resolveNode", new Dictionary<string, object>
                         {
                             { "backendNodeId", hostId }
-                        }).ConfigureAwait(false).GetAwaiter().GetResult();
+                        });
                         if (!hostResult.HasValue ||
                             !hostResult.Value.TryGetProperty("object", out JsonElement hostObj) ||
                             !hostObj.TryGetProperty("objectId", out JsonElement hostIdEl))
                             continue;
                         var hostObjectId = hostIdEl.GetString();
 
-                        var shadowResult = cdpSession.SendAsync("DOM.resolveNode", new Dictionary<string, object>
+                        var shadowResult = CdpSend(cdpSession, "DOM.resolveNode", new Dictionary<string, object>
                         {
                             { "backendNodeId", shadowId }
-                        }).ConfigureAwait(false).GetAwaiter().GetResult();
+                        });
                         if (!shadowResult.HasValue ||
                             !shadowResult.Value.TryGetProperty("object", out JsonElement shadowObj) ||
                             !shadowObj.TryGetProperty("objectId", out JsonElement shadowIdEl))
@@ -416,12 +483,12 @@ namespace PercyIO.Playwright
 
                         if (hostObjectId == null || shadowObjectId == null) continue;
 
-                        cdpSession.SendAsync("Runtime.callFunctionOn", new Dictionary<string, object>
+                        CdpSend(cdpSession, "Runtime.callFunctionOn", new Dictionary<string, object>
                         {
                             { "functionDeclaration", "function(shadowRoot) { window.__percyClosedShadowRoots.set(this, shadowRoot); }" },
                             { "objectId", hostObjectId },
                             { "arguments", new[] { new Dictionary<string, object> { { "objectId", shadowObjectId } } } }
-                        }).ConfigureAwait(false).GetAwaiter().GetResult();
+                        });
                     }
                     catch (Exception perPairErr)
                     {
@@ -1085,8 +1152,17 @@ namespace PercyIO.Playwright
                 if (PercyPlaywrightDriver.EvaluateSync<bool>(page, "!!window.PercyDOM") == false)
                     PercyPlaywrightDriver.EvaluateSync<string>(page, GetPercyDOM());
 
-                // Expose closed shadow roots via CDP before serialization
-                ExposeClosedShadowRoots(page);
+                // Expose closed shadow roots via CDP before serialization. Best effort: a failure
+                // here (including a Playwright API mismatch surfacing as MissingMethodException
+                // when this method is JIT-compiled) must not cost the snapshot.
+                try
+                {
+                    _exposeClosedShadowRoots(page);
+                }
+                catch (Exception err)
+                {
+                    Log($"Could not expose closed shadow roots: {err.Message}", "debug");
+                }
 
                 // Convert IEnumerable to Dictionary for proper JSON serialization
                 var optionsDict = options?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
