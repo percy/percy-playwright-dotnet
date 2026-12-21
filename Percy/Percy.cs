@@ -340,6 +340,28 @@ namespace PercyIO.Playwright
 
         public class Options : Dictionary<string, object> { }
 
+        // Microsoft.Playwright 1.65 added an optional third parameter to ICDPSession.SendAsync.
+        // This SDK is compiled against an older Playwright, so a direct call binds to the
+        // two-parameter method and throws MissingMethodException on 1.65+ (PER-11924). Look the
+        // method up on the public interface at runtime and pass null for the optional options.
+        private static readonly MethodInfo CdpSendAsync = typeof(ICDPSession).GetMethod("SendAsync")!;
+
+        private static JsonElement? CdpSend(ICDPSession session, string method, Dictionary<string, object>? args = null)
+        {
+            object?[] argv = CdpSendAsync.GetParameters().Length == 3
+                ? new object?[] { method, args, null }
+                : new object?[] { method, args };
+            try
+            {
+                var task = (Task<JsonElement?>)CdpSendAsync.Invoke(session, argv)!;
+                return task.ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+            catch (TargetInvocationException e) when (e.InnerException != null)
+            {
+                throw e.InnerException;
+            }
+        }
+
         /// <summary>
         /// Use CDP to discover closed shadow roots and expose them to PercyDOM.serialize().
         /// </summary>
@@ -358,13 +380,13 @@ namespace PercyIO.Playwright
 
             try
             {
-                cdpSession.SendAsync("DOM.enable").ConfigureAwait(false).GetAwaiter().GetResult();
+                CdpSend(cdpSession, "DOM.enable");
 
-                var docResult = cdpSession.SendAsync("DOM.getDocument", new Dictionary<string, object>
+                var docResult = CdpSend(cdpSession, "DOM.getDocument", new Dictionary<string, object>
                 {
                     { "depth", -1 },
                     { "pierce", true }
-                }).ConfigureAwait(false).GetAwaiter().GetResult();
+                });
 
                 var root = docResult.Value.GetProperty("root");
 
@@ -394,20 +416,20 @@ namespace PercyIO.Playwright
                     // keep going so partial capture still wins.
                     try
                     {
-                        var hostResult = cdpSession.SendAsync("DOM.resolveNode", new Dictionary<string, object>
+                        var hostResult = CdpSend(cdpSession, "DOM.resolveNode", new Dictionary<string, object>
                         {
                             { "backendNodeId", hostId }
-                        }).ConfigureAwait(false).GetAwaiter().GetResult();
+                        });
                         if (!hostResult.HasValue ||
                             !hostResult.Value.TryGetProperty("object", out JsonElement hostObj) ||
                             !hostObj.TryGetProperty("objectId", out JsonElement hostIdEl))
                             continue;
                         var hostObjectId = hostIdEl.GetString();
 
-                        var shadowResult = cdpSession.SendAsync("DOM.resolveNode", new Dictionary<string, object>
+                        var shadowResult = CdpSend(cdpSession, "DOM.resolveNode", new Dictionary<string, object>
                         {
                             { "backendNodeId", shadowId }
-                        }).ConfigureAwait(false).GetAwaiter().GetResult();
+                        });
                         if (!shadowResult.HasValue ||
                             !shadowResult.Value.TryGetProperty("object", out JsonElement shadowObj) ||
                             !shadowObj.TryGetProperty("objectId", out JsonElement shadowIdEl))
@@ -416,12 +438,12 @@ namespace PercyIO.Playwright
 
                         if (hostObjectId == null || shadowObjectId == null) continue;
 
-                        cdpSession.SendAsync("Runtime.callFunctionOn", new Dictionary<string, object>
+                        CdpSend(cdpSession, "Runtime.callFunctionOn", new Dictionary<string, object>
                         {
                             { "functionDeclaration", "function(shadowRoot) { window.__percyClosedShadowRoots.set(this, shadowRoot); }" },
                             { "objectId", hostObjectId },
                             { "arguments", new[] { new Dictionary<string, object> { { "objectId", shadowObjectId } } } }
-                        }).ConfigureAwait(false).GetAwaiter().GetResult();
+                        });
                     }
                     catch (Exception perPairErr)
                     {
