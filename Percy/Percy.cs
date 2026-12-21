@@ -1108,14 +1108,7 @@ namespace PercyIO.Playwright
                     PercyPlaywrightDriver.EvaluateSync<string>(page, GetPercyDOM());
 
                 // Expose closed shadow roots via CDP before serialization
-                try
-                {
-                    ExposeClosedShadowRoots(page);
-                }
-                catch (Exception err)
-                {
-                    Log($"Could not expose closed shadow roots: {err.Message}", "debug");
-                }
+                ExposeClosedShadowRoots(page);
 
                 // Convert IEnumerable to Dictionary for proper JSON serialization
                 var optionsDict = options?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
